@@ -125,6 +125,12 @@ class FavoritesProvider implements vscode.TreeDataProvider<FavoriteItem>, vscode
     return '';
   }
 
+  getRelativePath(item: FavoriteItem): string {
+    const uri = vscode.Uri.parse(item.uri);
+    const folder = this.getRelevantWorkspaceFolder(uri);
+    return folder ? path.relative(folder.uri.fsPath, uri.fsPath) : uri.fsPath;
+  }
+
   getTreeItem(element: FavoriteItem): vscode.TreeItem {
     const uri = vscode.Uri.parse(element.uri);
     const item = new vscode.TreeItem(path.basename(uri.fsPath), vscode.TreeItemCollapsibleState.None);
@@ -249,6 +255,10 @@ export function activate(context: vscode.ExtensionContext) {
           await vscode.commands.executeCommand('list.expand');
         }
       } catch {}
+    }),
+
+    vscode.commands.registerCommand('favorites.copyRelativePath', async (item: FavoriteItem) => {
+      await vscode.env.clipboard.writeText(provider.getRelativePath(item));
     }),
 
     vscode.commands.registerCommand('favorites.openQuickPick', async () => {

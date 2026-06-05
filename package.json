@@ -29,13 +29,21 @@
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "favorites",
+          "title": "Favorites",
+          "icon": "favorites.svg"
+        }
+      ]
+    },
     "views": {
-      "explorer": [
+      "favorites": [
         {
           "id": "favorites",
           "name": "Favorites",
-          "when": "true",
-          "icon": "$(star-full)"
+          "when": "true"
         }
       ]
     },
@@ -48,6 +56,11 @@
         "command": "favorites.remove",
         "title": "Remove from Favorites",
         "icon": "$(close)"
+      },
+      {
+        "command": "favorites.copyRelativePath",
+        "title": "Copy Relative Path",
+        "icon": "$(copy)"
       },
       {
         "command": "favorites.openQuickPick",
@@ -63,9 +76,14 @@
       ],
       "view/item/context": [
         {
+          "command": "favorites.copyRelativePath",
+          "when": "view == favorites",
+          "group": "inline@1"
+        },
+        {
           "command": "favorites.remove",
           "when": "view == favorites",
-          "group": "inline"
+          "group": "inline@2"
         }
       ]
     }
