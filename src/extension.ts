@@ -21,12 +21,13 @@ class FavoritesProvider implements vscode.TreeDataProvider<FavoriteItem>, vscode
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private favorites = new Set<string>();
   private items: FavoriteItem[] = [];
+  private writeQueue: Thenable<void> = Promise.resolve();
 
   constructor(private context: vscode.ExtensionContext) {
     this.loadFavorites();
   }
 
-  private getGitRepoId(folderPath: string): string | undefined {
+  private getGitCommonDir(folderPath: string): string | undefined {
     try {
       const commonDir = execSync('git rev-parse --git-common-dir', {
         cwd: folderPath,
@@ -39,9 +40,43 @@ class FavoritesProvider implements vscode.TreeDataProvider<FavoriteItem>, vscode
     }
   }
 
+  // Stable across machines: same repo cloned via SSH or HTTPS yields the same id.
+  private getRepoId(folderPath: string): string | undefined {
+    try {
+      let url = execSync('git config --get remote.origin.url', {
+        cwd: folderPath,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe']
+      }).trim();
+      if (!url) return undefined;
+      url = url.replace(/\.git$/, '').replace(/\/$/, '');
+      url = url.replace(/^git@([^:]+):/, 'https://$1/');
+      return url.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+
   private getStorageKey(folderPath: string): string {
-    const gitId = this.getGitRepoId(folderPath);
-    return gitId ? `favorites_git_${gitId}` : `favorites_${folderPath}`;
+    return this.getRepoId(folderPath) || folderPath;
+  }
+
+  private readSettings(): Record<string, StoredFavoriteItem[]> {
+    return vscode.workspace.getConfiguration('explorerFavorites').get<Record<string, StoredFavoriteItem[]>>('favorites', {});
+  }
+
+  private writeSettings(all: Record<string, StoredFavoriteItem[]>): Thenable<void> {
+    return vscode.workspace.getConfiguration('explorerFavorites').update('favorites', all, vscode.ConfigurationTarget.Global);
+  }
+
+  // Serialize read-modify-write so concurrent saves (multi-folder reorder, rapid edits) don't drop buckets.
+  private writeBucket(key: string, stored: StoredFavoriteItem[]) {
+    const write = () => {
+      const all = this.readSettings();
+      all[key] = stored;
+      return this.writeSettings(all);
+    };
+    this.writeQueue = this.writeQueue.then(write, write).then(undefined, () => {});
   }
 
   private getRelevantWorkspaceFolder(uri: vscode.Uri): vscode.WorkspaceFolder | undefined {
@@ -59,43 +94,39 @@ class FavoritesProvider implements vscode.TreeDataProvider<FavoriteItem>, vscode
     return vscode.Uri.file(path.resolve(workspaceRoot, relativePath)).toString();
   }
 
-  private loadFavorites() {
+  loadFavorites() {
     this.items = [];
     this.favorites = new Set();
 
     if (vscode.workspace.workspaceFolders) {
+      const all = this.readSettings();
       const loadedKeys = new Set<string>();
       for (const folder of vscode.workspace.workspaceFolders) {
         const folderPath = folder.uri.fsPath;
         const key = this.getStorageKey(folderPath);
-
         if (loadedKeys.has(key)) continue;
         loadedKeys.add(key);
 
-        let stored = this.context.globalState.get<any[]>(key, []);
+        let stored: StoredFavoriteItem[] = all[key] || [];
 
-        // Migrate from legacy key (absolute-path-based) if new key is empty
+        // Migrate from legacy globalState key if the settings bucket is empty
         if (!stored.length) {
-          const legacyKey = `favorites_${folderPath}`;
-          if (legacyKey !== key) {
-            const legacyItems = this.context.globalState.get<any[]>(legacyKey, []);
-            if (legacyItems.length) {
-              const converted: StoredFavoriteItem[] = legacyItems.map((item: any) => ({
-                relativePath: this.toRelativePath(item.uri, folderPath),
-                type: item.type,
-                order: item.order
-              }));
-              this.context.globalState.update(key, converted);
-              this.context.globalState.update(legacyKey, undefined);
-              stored = converted;
-            }
+          const commonDir = this.getGitCommonDir(folderPath);
+          const legacyKey = commonDir ? `favorites_git_${commonDir}` : `favorites_${folderPath}`;
+          const legacyItems = this.context.globalState.get<any[]>(legacyKey, []);
+          if (legacyItems.length) {
+            stored = legacyItems.map((item: any) => ({
+              relativePath: this.toRelativePath(item.uri, folderPath),
+              type: item.type,
+              order: item.order
+            }));
+            this.writeBucket(key, stored);
+            this.context.globalState.update(legacyKey, undefined);
           }
         }
 
         for (const item of stored) {
-          const favItem: FavoriteItem = 'relativePath' in item
-            ? { uri: this.toAbsoluteUri(item.relativePath, folderPath), type: item.type, order: item.order }
-            : item as FavoriteItem;
+          const favItem: FavoriteItem = { uri: this.toAbsoluteUri(item.relativePath, folderPath), type: item.type, order: item.order };
           this.items.push(favItem);
           this.favorites.add(favItem.uri);
         }
@@ -107,13 +138,15 @@ class FavoritesProvider implements vscode.TreeDataProvider<FavoriteItem>, vscode
   }
 
   private saveFavorites(folderPath: string, items: FavoriteItem[]) {
-    const key = this.getStorageKey(folderPath);
-    const stored: StoredFavoriteItem[] = items.map(item => ({
+    if (!vscode.workspace.workspaceFolders) {
+      this.context.globalState.update('favorites_global', items);
+      return;
+    }
+    this.writeBucket(this.getStorageKey(folderPath), items.map(item => ({
       relativePath: this.toRelativePath(item.uri, folderPath),
       type: item.type,
       order: item.order
-    }));
-    this.context.globalState.update(key, stored);
+    })));
   }
 
   getDescription(uri: vscode.Uri): string {
@@ -232,6 +265,13 @@ export function activate(context: vscode.ExtensionContext) {
   vscode.window.createTreeView('favorites', { treeDataProvider: provider, dragAndDropController: provider });
 
   context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration(e => {
+      if (e.affectsConfiguration('explorerFavorites.favorites')) {
+        provider.loadFavorites();
+        provider.refresh();
+      }
+    }),
+
     vscode.commands.registerCommand('favorites.add', async (uri: vscode.Uri) => {
       try {
         const stat = await vscode.workspace.fs.stat(uri);

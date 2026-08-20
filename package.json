@@ -47,6 +47,16 @@
         }
       ]
     },
+    "configuration": {
+      "title": "Explorer Favorites",
+      "properties": {
+        "explorerFavorites.favorites": {
+          "type": "object",
+          "default": {},
+          "description": "Favorites keyed by repository remote URL. Synced across machines via Settings Sync."
+        }
+      }
+    },
     "commands": [
       {
         "command": "favorites.add",
